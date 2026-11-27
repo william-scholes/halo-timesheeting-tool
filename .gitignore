@@ -1,0 +1,16 @@
+.cursor/
+.vscode/
+priv/
+changes.md
+todo.txt
+local_data/
+config.json
+*.local.json
+*.har
+*.gguf
+*.log
+*.bak
+*.tmp
+*.jwt
+*.secret
+.env

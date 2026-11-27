@@ -1,0 +1,22 @@
+{
+  "halo_url": "https://your-company.halopsa.com",
+  "llama_server_path": "C:\\path\\to\\llama-server.exe",
+  "model_path": "C:\\path\\to\\gemma-4-E4B-it-Q4_K_M.gguf",
+  "host": "127.0.0.1",
+  "port": 8089,
+  "ctx_size": 8192,
+  "n_gpu_layers": "auto",
+  "temperature": 0.1,
+  "top_p": 0.9,
+  "seed": 42,
+  "extra_args": [
+    "--jinja",
+    "--reasoning-budget",
+    "0",
+    "--parallel",
+    "1"
+  ],
+  "reuse_existing_server": true,
+  "auto_stop_managed_server": true,
+  "startup_timeout_seconds": 90
+}
