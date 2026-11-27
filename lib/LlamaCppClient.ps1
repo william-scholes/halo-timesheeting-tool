@@ -16,7 +16,7 @@ function Get-DefaultAiConfig {
         temperature              = 0.1
         top_p                    = 0.9
         seed                     = 42
-        extra_args               = @("--jinja", "--reasoning-budget", "0", "--parallel", "1")
+        extra_args               = @("--fit", "on", "--jinja", "--reasoning-budget", "0", "--parallel", "1", "-fa", "on", "-ctk", "q8_0", "-ctv", "q8_0", "-t", "4")
         reuse_existing_server    = $true
         auto_stop_managed_server = $true
         startup_timeout_seconds  = 90
@@ -449,6 +449,25 @@ Given a single work block's raw notes and a list of open HaloPSA tickets:
             $CacheMap[$Item.CacheKey] = @{ halo_note = [string]$Result.halo_note }
         }
 
+        foreach ($Item in $PendingInternal) {
+            $Completed++
+            if ($null -ne $StatusCallback) {
+                & $StatusCallback "Summarizing internal notes ($Completed / $TotalCalls): $($Item.Group.Day)..."
+            }
+            [System.Windows.Forms.Application]::DoEvents()
+
+            $Result = Invoke-LlamaJsonChat `
+                -BaseUrl $ServerHandle.BaseUrl `
+                -Config $Config `
+                -SystemPrompt $LinkedSystemPrompt `
+                -UserPrompt $Item.Prompt `
+                -SchemaName "internal_summary" `
+                -JsonSchema $LinkedSchema
+
+            $Item.Group.AiSummaryNote = [string]$Result.halo_note
+            $CacheMap[$Item.CacheKey] = @{ halo_note = [string]$Result.halo_note }
+        }
+
         foreach ($Item in $PendingUnlinked) {
             $Completed++
             if ($null -ne $StatusCallback) {
@@ -476,25 +495,6 @@ Given a single work block's raw notes and a list of open HaloPSA tickets:
                 halo_note         = [string]$Result.halo_note
                 match_reason      = [string]$Result.match_reason
             }
-        }
-
-        foreach ($Item in $PendingInternal) {
-            $Completed++
-            if ($null -ne $StatusCallback) {
-                & $StatusCallback "Summarizing internal notes ($Completed / $TotalCalls): $($Item.Group.Day)..."
-            }
-            [System.Windows.Forms.Application]::DoEvents()
-
-            $Result = Invoke-LlamaJsonChat `
-                -BaseUrl $ServerHandle.BaseUrl `
-                -Config $Config `
-                -SystemPrompt $LinkedSystemPrompt `
-                -UserPrompt $Item.Prompt `
-                -SchemaName "internal_summary" `
-                -JsonSchema $LinkedSchema
-
-            $Item.Group.AiSummaryNote = [string]$Result.halo_note
-            $CacheMap[$Item.CacheKey] = @{ halo_note = [string]$Result.halo_note }
         }
 
         Save-AiCacheMap -Paths $Paths -WeekKey $Aggregation.WeekKey -CacheMap $CacheMap
@@ -582,7 +582,7 @@ function Show-AiSettingsDialog {
 
             <Label Grid.Row="4" Grid.Column="0" Content="GPU Layers / Temp:" FontWeight="Bold" VerticalAlignment="Center"/>
             <StackPanel Grid.Row="4" Grid.Column="1" Grid.ColumnSpan="2" Orientation="Horizontal" Margin="0,4,0,4">
-                <TextBox Name="GpuLayersBox" Width="80" Height="26" VerticalContentAlignment="Center" Margin="0,0,18,0" ToolTip="Use 'auto', '99' (full GPU), or '0' (CPU only)"/>
+                <TextBox Name="GpuLayersBox" Width="80" Height="26" VerticalContentAlignment="Center" Margin="0,0,18,0" ToolTip="Use 'auto' (recommended with --fit on), blank to omit, 'all'/'99' (full GPU), or '0' (CPU only)"/>
                 <Label Content="Temp:" FontWeight="Bold" VerticalAlignment="Center"/>
                 <TextBox Name="TempBox" Width="60" Height="26" VerticalContentAlignment="Center" Margin="0,0,18,0"/>
                 <Label Content="Seed:" FontWeight="Bold" VerticalAlignment="Center"/>
@@ -590,7 +590,7 @@ function Show-AiSettingsDialog {
             </StackPanel>
 
             <Label Grid.Row="5" Grid.Column="0" Content="Extra CLI Args:" FontWeight="Bold" VerticalAlignment="Center"/>
-            <TextBox Name="ExtraArgsBox" Grid.Row="5" Grid.Column="1" Grid.ColumnSpan="2" Height="26" VerticalContentAlignment="Center" Margin="0,4,0,4" ToolTip="Space-separated flags passed to llama-server.exe (e.g. --jinja --reasoning-budget 0)"/>
+            <TextBox Name="ExtraArgsBox" Grid.Row="5" Grid.Column="1" Grid.ColumnSpan="2" Height="26" VerticalContentAlignment="Center" Margin="0,4,0,4" ToolTip="Space-separated flags passed to llama-server.exe (e.g. --fit on --jinja --reasoning-budget 0 --parallel 1 -fa on -ctk q8_0 -ctv q8_0 -t 4)"/>
 
             <Label Grid.Row="6" Grid.Column="0" Content="Startup Timeout (s):" FontWeight="Bold" VerticalAlignment="Center"/>
             <TextBox Name="TimeoutBox" Grid.Row="6" Grid.Column="1" Width="80" HorizontalAlignment="Left" Height="26" VerticalContentAlignment="Center" Margin="0,4,0,4"/>
@@ -666,7 +666,7 @@ function Show-AiSettingsDialog {
             ctx_size                 = $CtxVal
             n_gpu_layers             = $GpuLayersBox.Text.Trim()
             temperature              = $TempVal
-            top_p                    = 0.9
+            top_p                    = if ($null -ne $Config.top_p) { [double]$Config.top_p } else { 0.9 }
             seed                     = $SeedVal
             extra_args               = $ExtraArr
             reuse_existing_server    = [bool]$ReuseServerChk.IsChecked

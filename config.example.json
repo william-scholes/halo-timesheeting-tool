@@ -10,11 +10,21 @@
   "top_p": 0.9,
   "seed": 42,
   "extra_args": [
+    "--fit",
+    "on",
     "--jinja",
     "--reasoning-budget",
     "0",
     "--parallel",
-    "1"
+    "1",
+    "-fa",
+    "on",
+    "-ctk",
+    "q8_0",
+    "-ctv",
+    "q8_0",
+    "-t",
+    "4"
   ],
   "reuse_existing_server": true,
   "auto_stop_managed_server": true,
