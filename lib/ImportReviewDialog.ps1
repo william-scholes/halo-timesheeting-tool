@@ -96,23 +96,40 @@ function Show-ImportReviewDialog {
     $GridIsLoaded = ($LoadedGridRows.Count -gt 0)
 
     # Build ticket lookup & selector options (prefer loaded grid tickets when loaded, else cached catalog)
-    $TicketChoices = New-Object System.Collections.Generic.List[object]
-    $LoadedIdSet = @{}
+    $TicketChoices  = New-Object System.Collections.Generic.List[object]
+    $AvailableIdSet = @{}
     $TicketLabelMap = @{}
+
+    # Leading placeholder option avoids blank/empty-looking ComboBoxes and lets users clear a suggestion to skip
+    $TicketChoices.Add([PSCustomObject]@{
+        TicketID     = $null
+        TicketKey    = ""
+        DisplayLabel = "— Select ticket to map (or skip) —"
+    })
+
     if ($GridIsLoaded) {
         foreach ($R in $LoadedGridRows) {
             $Tid = [int]$R.TicketID
-            $LoadedIdSet[$Tid] = $true
+            $AvailableIdSet[$Tid] = $true
             $Lbl = Format-TicketDisplayLabel -TicketID $Tid -ClientName ([string]$R.ClientName) -Project ([string]$R.Project) -TicketSummary ([string]$R.TicketSummary)
             $TicketLabelMap[$Tid] = $Lbl
-            $TicketChoices.Add([PSCustomObject]@{ TicketID = $Tid; DisplayLabel = $Lbl })
+            $TicketChoices.Add([PSCustomObject]@{ TicketID = $Tid; TicketKey = "$Tid"; DisplayLabel = $Lbl })
         }
     } else {
         foreach ($T in $TicketCatalog) {
             $Tid = [int]$T.TicketID
+            $AvailableIdSet[$Tid] = $true
             $TicketLabelMap[$Tid] = $T.DisplayLabel
-            $TicketChoices.Add([PSCustomObject]@{ TicketID = $Tid; DisplayLabel = $T.DisplayLabel })
+            $TicketChoices.Add([PSCustomObject]@{ TicketID = $Tid; TicketKey = "$Tid"; DisplayLabel = $T.DisplayLabel })
         }
+    }
+
+    $NotMappableChoices = @(
+        [PSCustomObject]@{ TicketID = $null; TicketKey = ""; DisplayLabel = "(Fix time in Work Notes)" }
+    )
+
+    $NewRowChoices = {
+        return @($TicketChoices.ToArray())
     }
 
     $OriginalMap = @{}
@@ -200,95 +217,164 @@ function Show-ImportReviewDialog {
         $ReadyItems.Add($Row)
     }
 
-    # 1. Process Linked Groups
+    # 1. Process Linked Groups (explicitly linked by user in Work Notes)
     foreach ($Grp in $Aggregation.LinkedGroups) {
-        if ($GridIsLoaded -and -not $LoadedIdSet.ContainsKey([int]$Grp.TicketID)) {
+        if ($GridIsLoaded -and -not $AvailableIdSet.ContainsKey([int]$Grp.TicketID)) {
             $AttentionItems.Add([PSCustomObject]@{
-                Day              = $Grp.Day
-                Kind             = "Not in Grid (#$($Grp.TicketID))"
-                RawMinutes       = $Grp.TotalMinutes
-                RoundedHours     = [double]$Grp.RoundedHours
-                Summary          = $Grp.AiSummaryNote
-                Reason           = "Ticket #$($Grp.TicketID) is not in your loaded grid. Pick one of your loaded tickets below to map it, or leave unassigned to skip."
-                RawExcerpt       = $Grp.RawNotesCombined
-                CanMap           = $true
-                AssignTicketID   = $null
-                TicketChoices    = @($TicketChoices.ToArray())
+                Day                 = $Grp.Day
+                TimeWindow          = "$($Grp.TotalMinutes)m"
+                Kind                = "Not in Grid (#$($Grp.TicketID))"
+                RawMinutes          = $Grp.TotalMinutes
+                RoundedHours        = [double]$Grp.RoundedHours
+                Summary             = $Grp.AiSummaryNote
+                Reason              = "Ticket #$($Grp.TicketID) is not in your loaded grid. Pick one of your loaded tickets to remap it, or leave skipped."
+                RawExcerpt          = $Grp.RawNotesCombined
+                CanMap              = $true
+                SuggestedTicketID   = $null
+                SuggestedConfidence = ""
+                AssignTicketKey     = ""
+                TicketChoices       = (& $NewRowChoices)
             })
         } else {
             & $AddOrMergeReady $Grp.Day ([int]$Grp.TicketID) "Linked" $Grp.TotalMinutes $Grp.AiSummaryNote $Grp.RawNotesCombined
         }
     }
 
-    # 2. Process Unlinked Blocks (AI-matched vs Attention)
-    foreach ($Blk in $Aggregation.UnlinkedBlocks) {
-        $MatchedId = $null
-        if ($null -ne $Blk.MatchedTicketID -and "$($Blk.MatchedTicketID)" -match '^-?\d+$') {
-            $MatchedId = [int]$Blk.MatchedTicketID
-        }
-
-        $IsQuickTimeMatch = ($null -ne $MatchedId -and $MatchedId -lt 0 -and $Blk.Category -in @("ticket", "admin", "internal_meeting"))
-        $IsHighOrMed = ($Blk.Confidence -in @("high", "medium")) -and ($null -ne $MatchedId) -and ($Blk.Category -eq "ticket" -or $IsQuickTimeMatch)
-        $IsInGridOk  = (-not $GridIsLoaded) -or ($null -ne $MatchedId -and $LoadedIdSet.ContainsKey($MatchedId))
-
-        if ($IsHighOrMed -and $IsInGridOk) {
-            $Src = "AI Match ($($Blk.Confidence))"
-            & $AddOrMergeReady $Blk.Day $MatchedId $Src $Blk.DurationMinutes $Blk.AiSummaryNote "[$($Blk.StartTime)-$($Blk.EndTime)] $($Blk.Notes)"
-        } else {
-            $KindLbl = if ($Blk.Category -ne "ticket") {
-                "Internal ($($Blk.Category))"
-            } elseif ($null -ne $MatchedId -and -not $IsInGridOk) {
-                "AI Match Not in Grid (#$MatchedId)"
-            } else {
-                "Unmatched ($($Blk.Confidence))"
-            }
-
-            $AttentionItems.Add([PSCustomObject]@{
-                Day            = $Blk.Day
-                Kind           = $KindLbl
-                RawMinutes     = $Blk.DurationMinutes
-                RoundedHours   = [double]$Blk.RoundedHours
-                Summary        = $Blk.AiSummaryNote
-                Reason         = if (-not [string]::IsNullOrWhiteSpace($Blk.MatchReason)) { $Blk.MatchReason } else { "No confident ticket match." }
-                RawExcerpt     = "[$($Blk.StartTime)-$($Blk.EndTime)] $($Blk.Notes)"
-                CanMap         = ($Blk.Category -ne "break")
-                AssignTicketID = $null
-                TicketChoices  = @($TicketChoices.ToArray())
-            })
-        }
+    # 2. Process Unlinked Blocks — keep ALL AI matches in the bottom review table (pre-selected)
+    #    so users can verify/adjust every individual block BEFORE merging into Ready to Apply.
+    $HasMatchResolver = ($null -ne (Get-Command -Name "Resolve-UnlinkedAiMatch" -ErrorAction SilentlyContinue))
+    $CategoryDisplayMap = @{
+        "ticket"           = "Unmatched Ticket"
+        "admin"            = "Unmatched (Admin)"
+        "internal_meeting" = "Unmatched (Internal Meeting)"
+        "peer_support"     = "Unmatched (Peer Support)"
+        "training"         = "Unmatched (Training)"
+        "break"            = "Break / Non-Work"
     }
 
-    # 3. Process Explicit Internal Groups
+    foreach ($Blk in $Aggregation.UnlinkedBlocks) {
+        if ($HasMatchResolver) {
+            $Resolved = Resolve-UnlinkedAiMatch `
+                -MatchedTicketID $Blk.MatchedTicketID `
+                -Confidence ([string]$Blk.Confidence) `
+                -Category ([string]$Blk.Category) `
+                -MatchReason ([string]$Blk.MatchReason) `
+                -RawNotes ([string]$Blk.Notes) `
+                -CatalogIdSet $AvailableIdSet
+            $MatchedId  = $Resolved.MatchedTicketID
+            $Confidence = $Resolved.Confidence
+            $Category   = $Resolved.Category
+            $ReasonBase = $Resolved.MatchReason
+        } else {
+            $MatchedId = $null
+            if ($null -ne $Blk.MatchedTicketID -and "$($Blk.MatchedTicketID)" -match '^-?\d+$') {
+                $MatchedId = [int]$Blk.MatchedTicketID
+            }
+            if ($null -ne $MatchedId -and -not $AvailableIdSet.ContainsKey($MatchedId) -and $MatchedId -gt 0 -and $AvailableIdSet.ContainsKey(-$MatchedId)) {
+                $MatchedId = -$MatchedId
+            }
+            $Confidence = if ([string]::IsNullOrWhiteSpace($Blk.Confidence)) { "unmatched" } else { ([string]$Blk.Confidence).Trim().ToLowerInvariant() }
+            $Category   = if ([string]::IsNullOrWhiteSpace($Blk.Category)) { "ticket" } else { ([string]$Blk.Category).Trim().ToLowerInvariant() }
+            if ($null -ne $MatchedId -and $MatchedId -gt 0 -and $AvailableIdSet.ContainsKey($MatchedId) -and $Category -ne "break") {
+                $Category = "ticket"
+            }
+            $ReasonBase = if ($null -eq $Blk.MatchReason) { "" } else { ([string]$Blk.MatchReason).Trim() }
+        }
+
+        $IsKnownTicket = ($null -ne $MatchedId -and $AvailableIdSet.ContainsKey($MatchedId))
+        $SuggestedId   = $null
+        $SuggestedConf = ""
+        $SuggestedKey  = ""
+        $ReasonText    = $ReasonBase
+
+        if ($Category -eq "break") {
+            $KindLbl = "Break / Non-Work"
+            if ([string]::IsNullOrWhiteSpace($ReasonText)) {
+                $ReasonText = "Detected as break / non-work time. Leave skipped, or pick a ticket to map."
+            }
+        } elseif ($null -ne $MatchedId -and -not $IsKnownTicket) {
+            $KindLbl = if ($GridIsLoaded) { "Not in Grid (#$MatchedId)" } else { "Unknown Ticket (#$MatchedId)" }
+            $Prefix  = if ($GridIsLoaded) {
+                "AI matched #$MatchedId, which is not in your loaded timesheet grid. Pick a loaded ticket to remap or leave skipped."
+            } else {
+                "AI matched #$MatchedId, which is not in your cached ticket list. Pick a ticket to map or leave skipped."
+            }
+            $ReasonText = if ([string]::IsNullOrWhiteSpace($ReasonText)) { $Prefix } else { "$Prefix ($ReasonText)" }
+        } elseif ($IsKnownTicket) {
+            # Valid AI match (high / medium / low) -> pre-select ticket in dropdown for human review before merging
+            $KindLbl       = "AI Match ($Confidence)"
+            $SuggestedId   = $MatchedId
+            $SuggestedConf = $Confidence
+            $SuggestedKey  = "$MatchedId"
+            if ([string]::IsNullOrWhiteSpace($ReasonText)) {
+                $ReasonText = "AI suggested ticket #$MatchedId — verify or change dropdown, then click Move Mapped Rows -> Ready."
+            }
+        } else {
+            $KindLbl = if ($CategoryDisplayMap.ContainsKey($Category)) { $CategoryDisplayMap[$Category] } else { "Unmatched ($Category)" }
+            if ([string]::IsNullOrWhiteSpace($ReasonText)) {
+                $ReasonText = "No confident ticket match. Select a ticket from the dropdown to map, or leave skipped."
+            }
+        }
+
+        $AttentionItems.Add([PSCustomObject]@{
+            Day                 = $Blk.Day
+            TimeWindow          = "$($Blk.StartTime)-$($Blk.EndTime)"
+            Kind                = $KindLbl
+            RawMinutes          = $Blk.DurationMinutes
+            RoundedHours        = [double]$Blk.RoundedHours
+            Summary             = $Blk.AiSummaryNote
+            Reason              = $ReasonText
+            RawExcerpt          = "[$($Blk.StartTime)-$($Blk.EndTime)] $($Blk.Notes)"
+            CanMap              = $true
+            SuggestedTicketID   = $SuggestedId
+            SuggestedConfidence = $SuggestedConf
+            AssignTicketKey     = $SuggestedKey
+            TicketChoices       = (& $NewRowChoices)
+        })
+    }
+
+    # 3. Process Explicit Internal Groups (user selected "Internal / Admin (No Ticket)" in Work Notes)
     foreach ($IntGrp in $Aggregation.InternalGroups) {
         $AttentionItems.Add([PSCustomObject]@{
-            Day            = $IntGrp.Day
-            Kind           = "Internal / Admin"
-            RawMinutes     = $IntGrp.TotalMinutes
-            RoundedHours   = [double]$IntGrp.RoundedHours
-            Summary        = $IntGrp.AiSummaryNote
-            Reason         = "Marked as Internal / Admin (copy summary for Halo internal timesheet or map to a ticket)."
-            RawExcerpt     = $IntGrp.RawNotesCombined
-            CanMap         = $true
-            AssignTicketID = $null
-            TicketChoices  = @($TicketChoices.ToArray())
+            Day                 = $IntGrp.Day
+            TimeWindow          = "$($IntGrp.TotalMinutes)m"
+            Kind                = "Internal / Admin"
+            RawMinutes          = $IntGrp.TotalMinutes
+            RoundedHours        = [double]$IntGrp.RoundedHours
+            Summary             = $IntGrp.AiSummaryNote
+            Reason              = "Marked as Internal / Admin in Work Notes. Map to a Quick Time / Halo ticket or leave skipped."
+            RawExcerpt          = $IntGrp.RawNotesCombined
+            CanMap              = $true
+            SuggestedTicketID   = $null
+            SuggestedConfidence = ""
+            AssignTicketKey     = ""
+            TicketChoices       = (& $NewRowChoices)
         })
     }
 
     # 4. Process Incomplete Blocks
     foreach ($Inc in $Aggregation.IncompleteBlocks) {
+        $IncTime = if (-not [string]::IsNullOrWhiteSpace($Inc.StartTime) -or -not [string]::IsNullOrWhiteSpace($Inc.EndTime)) {
+            "$($Inc.StartTime)-$($Inc.EndTime)"
+        } else { "—" }
         $AttentionItems.Add([PSCustomObject]@{
-            Day            = $Inc.Day
-            Kind           = "Incomplete Time"
-            RawMinutes     = 0
-            RoundedHours   = 0
-            Summary        = if ([string]::IsNullOrWhiteSpace($Inc.Notes)) { "(No notes)" } else { $Inc.Notes }
-            Reason         = "$($Inc.Reason) — Fix Start/End time in Work Notes and re-run."
-            RawExcerpt     = "[$($Inc.TicketText)] Start: $($Inc.StartTime) | End: $($Inc.EndTime)`n$($Inc.Notes)"
-            CanMap         = $false
-            AssignTicketID = $null
-            TicketChoices  = @()
+            Day                 = $Inc.Day
+            TimeWindow          = $IncTime
+            Kind                = "Incomplete Time"
+            RawMinutes          = 0
+            RoundedHours        = 0
+            Summary             = if ([string]::IsNullOrWhiteSpace($Inc.Notes)) { "(No notes)" } else { $Inc.Notes }
+            Reason              = "$($Inc.Reason) — Fix Start/End time in Work Notes and re-run."
+            RawExcerpt          = "[$($Inc.TicketText)] Start: $($Inc.StartTime) | End: $($Inc.EndTime)`n$($Inc.Notes)"
+            CanMap              = $false
+            SuggestedTicketID   = $null
+            SuggestedConfidence = ""
+            AssignTicketKey     = ""
+            TicketChoices       = $NotMappableChoices
         })
     }
+
+    $MapColumnHeader = if ($GridIsLoaded) { "Target Ticket (Loaded)" } else { "Target Ticket (Cached)" }
 
     [xml]$ReviewXAML = @"
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
@@ -300,9 +386,9 @@ function Show-ImportReviewDialog {
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto"/>
             <RowDefinition Height="Auto"/>
-            <RowDefinition Height="2*"/>
+            <RowDefinition Height="1.25*"/>
             <RowDefinition Height="Auto"/>
-            <RowDefinition Height="*"/>
+            <RowDefinition Height="1.25*"/>
             <RowDefinition Height="Auto"/>
         </Grid.RowDefinitions>
 
@@ -323,7 +409,7 @@ function Show-ImportReviewDialog {
 
         <DockPanel Grid.Row="2" Margin="0,0,0,10">
             <DockPanel DockPanel.Dock="Top" Margin="0,0,0,4" LastChildFill="False">
-                <TextBlock DockPanel.Dock="Left" Text="READY TO APPLY (Hover any row to see raw source notes; double-click Note to open multi-line editor)" FontWeight="Bold" Foreground="#155724" VerticalAlignment="Center"/>
+                <TextBlock DockPanel.Dock="Left" Text="READY TO APPLY — LINKED &amp; APPROVED (Hover any row to see raw source notes; double-click Note to edit)" FontWeight="Bold" Foreground="#155724" VerticalAlignment="Center"/>
                 <Button Name="EditSelectedNoteBtn" DockPanel.Dock="Right" Content="Edit Selected Note..." Padding="8,3" Margin="8,0,0,0"/>
             </DockPanel>
             <DataGrid Name="ReadyGrid" AutoGenerateColumns="False" CanUserAddRows="False" CanUserDeleteRows="False" AlternatingRowBackground="#F8F9FA" HeadersVisibility="Column">
@@ -365,7 +451,7 @@ function Show-ImportReviewDialog {
 
         <DockPanel Grid.Row="4" Margin="0,0,0,10">
             <DockPanel DockPanel.Dock="Top" Margin="0,0,0,4" LastChildFill="False">
-                <TextBlock Name="AttentionHeader" DockPanel.Dock="Left" Text="NEEDS ATTENTION / INTERNAL &amp; UNMATCHED ITEMS" FontWeight="Bold" Foreground="#856404" VerticalAlignment="Center"/>
+                <TextBlock Name="AttentionHeader" DockPanel.Dock="Left" Text="AI SUGGESTED MATCHES &amp; NEEDS ATTENTION" FontWeight="Bold" Foreground="#856404" VerticalAlignment="Center"/>
                 <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
                     <Button Name="PromoteSelectedBtn" Content="Move Mapped Rows -&gt; Ready" Padding="10,3" Margin="0,0,8,0" Background="#0078D7" Foreground="White" FontWeight="Bold"/>
                     <Button Name="CopyAttentionBtn" Content="Copy Summary" Padding="8,3"/>
@@ -378,15 +464,38 @@ function Show-ImportReviewDialog {
                     </Style>
                 </DataGrid.RowStyle>
                 <DataGrid.Columns>
-                    <DataGridTextColumn Header="Day" Binding="{Binding Day}" IsReadOnly="True" Width="46"/>
-                    <DataGridTextColumn Header="Issue / Category" Binding="{Binding Kind}" IsReadOnly="True" Width="160"/>
-                    <DataGridTextColumn Header="Hours" Binding="{Binding RoundedHours, StringFormat=N2}" IsReadOnly="True" Width="56"/>
-                    <DataGridTextColumn Header="Summary" Binding="{Binding Summary, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" Width="*"/>
-                    <DataGridTextColumn Header="Reason / Guidance" Binding="{Binding Reason}" IsReadOnly="True" Width="260"/>
-                    <DataGridTemplateColumn Header="Map to Loaded Ticket" Width="280">
+                    <DataGridTextColumn Header="Day" Binding="{Binding Day}" IsReadOnly="True" Width="44"/>
+                    <DataGridTextColumn Header="Time" Binding="{Binding TimeWindow}" IsReadOnly="True" Width="82"/>
+                    <DataGridTextColumn Header="Match / Status" Binding="{Binding Kind}" IsReadOnly="True" Width="148"/>
+                    <DataGridTextColumn Header="Hours" Binding="{Binding RoundedHours, StringFormat=N2}" IsReadOnly="True" Width="52"/>
+                    <DataGridTextColumn Header="Summary" Binding="{Binding Summary, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" Width="1.1*">
+                        <DataGridTextColumn.ElementStyle>
+                            <Style TargetType="TextBlock">
+                                <Setter Property="TextWrapping" Value="Wrap"/>
+                                <Setter Property="Margin" Value="2"/>
+                            </Style>
+                        </DataGridTextColumn.ElementStyle>
+                    </DataGridTextColumn>
+                    <DataGridTextColumn Header="AI Reason / Guidance" Binding="{Binding Reason}" IsReadOnly="True" Width="1.2*">
+                        <DataGridTextColumn.ElementStyle>
+                            <Style TargetType="TextBlock">
+                                <Setter Property="TextWrapping" Value="Wrap"/>
+                                <Setter Property="Margin" Value="2"/>
+                            </Style>
+                        </DataGridTextColumn.ElementStyle>
+                    </DataGridTextColumn>
+                    <DataGridTemplateColumn Header="$MapColumnHeader" Width="300">
                         <DataGridTemplateColumn.CellTemplate>
                             <DataTemplate>
-                                <ComboBox ItemsSource="{Binding TicketChoices}" DisplayMemberPath="DisplayLabel" SelectedValuePath="TicketID" SelectedValue="{Binding AssignTicketID, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" IsEnabled="{Binding CanMap}" Margin="2"/>
+                                <ComboBox ItemsSource="{Binding TicketChoices}"
+                                          DisplayMemberPath="DisplayLabel"
+                                          SelectedValuePath="TicketKey"
+                                          SelectedValue="{Binding AssignTicketKey, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+                                          IsSynchronizedWithCurrentItem="False"
+                                          IsEnabled="{Binding CanMap}"
+                                          ToolTip="{Binding SelectedItem.DisplayLabel, RelativeSource={RelativeSource Self}}"
+                                          VerticalAlignment="Center"
+                                          Margin="2"/>
                             </DataTemplate>
                         </DataGridTemplateColumn.CellTemplate>
                     </DataGridTemplateColumn>
@@ -443,10 +552,31 @@ function Show-ImportReviewDialog {
                 $TotalDelta += $It.DeltaHours
             }
         }
-        $AttentionHeader.Text = "NEEDS ATTENTION / INTERNAL & UNMATCHED ITEMS ($($AttentionItems.Count))"
+        $MappedCount = 0
+        foreach ($Att in $AttentionItems) {
+            if ($Att.CanMap -and -not [string]::IsNullOrWhiteSpace([string]$Att.AssignTicketKey) -and ([string]$Att.AssignTicketKey) -match '^-?\d+$') {
+                $MappedCount++
+            }
+        }
+        $HeaderHint = if ($MappedCount -gt 0) { " — $MappedCount mapped, review & click Move" } else { "" }
+        $AttentionHeader.Text = "AI SUGGESTED MATCHES & NEEDS ATTENTION ($($AttentionItems.Count))$HeaderHint"
+        $PromoteSelectedBtn.Content = if ($MappedCount -gt 0) { "Move Mapped Rows -> Ready ($MappedCount)" } else { "Move Mapped Rows -> Ready" }
         $FooterSummaryText.Text = "Selected: $SelCount entries  |  Total hours: $([math]::Round($TotalSet, 2))h  (New delta: +$([math]::Round($TotalDelta, 2))h)"
     }
     &$RefreshFooter
+
+    # Live-update the 'Move Mapped Rows -> Ready (N)' count whenever the user picks/clears a ticket in any Attention row ComboBox
+    $AttentionGrid.AddHandler(
+        [System.Windows.Controls.Primitives.Selector]::SelectionChangedEvent,
+        [System.Windows.RoutedEventHandler]{
+            param($s, $e)
+            if ($e.OriginalSource -is [System.Windows.Controls.ComboBox]) {
+                $Dlg.Dispatcher.BeginInvoke([System.Windows.Threading.DispatcherPriority]::Background, [Action]{
+                    &$RefreshFooter
+                }) | Out-Null
+            }
+        }
+    )
 
     # Recompute Smart Reconcile on actual user clicks ONLY (ClickEvent never re-fires during Items.Refresh/binding)
     $UiState = @{ IsRefreshing = $false }
@@ -512,17 +642,26 @@ function Show-ImportReviewDialog {
 
         # Move ALL rows that have a target ticket chosen (avoids forcing row selection when user only clicked the ComboBox)
         $MappedRows = @($AttentionItems | Where-Object {
-            $_.CanMap -and $null -ne $_.AssignTicketID -and "$($_.AssignTicketID)" -match '^-?\d+$'
+            $_.CanMap -and -not [string]::IsNullOrWhiteSpace([string]$_.AssignTicketKey) -and ([string]$_.AssignTicketKey) -match '^-?\d+$'
         })
 
         if ($MappedRows.Count -eq 0) {
-            [System.Windows.MessageBox]::Show("Choose a target ticket in the 'Map to Loaded Ticket' dropdown on one or more rows first.", "Select a Target Ticket", 0, 48) | Out-Null
+            [System.Windows.MessageBox]::Show("Choose a target ticket in the '$MapColumnHeader' dropdown on one or more rows first.", "Select a Target Ticket", 0, 48) | Out-Null
             return
         }
 
         foreach ($RowToMove in $MappedRows) {
-            $Tid = [int]$RowToMove.AssignTicketID
-            & $AddOrMergeReady $RowToMove.Day $Tid "Manual Map" ([int]$RowToMove.RawMinutes) ([string]$RowToMove.Summary) ([string]$RowToMove.RawExcerpt)
+            $Tid = [int]$RowToMove.AssignTicketKey
+            $MoveSrc = if ($null -ne $RowToMove.SuggestedTicketID -and [int]$RowToMove.SuggestedTicketID -eq $Tid) {
+                if (-not [string]::IsNullOrWhiteSpace([string]$RowToMove.SuggestedConfidence)) {
+                    "AI Match ($($RowToMove.SuggestedConfidence))"
+                } else {
+                    "AI Match"
+                }
+            } else {
+                "Manual Map"
+            }
+            & $AddOrMergeReady $RowToMove.Day $Tid $MoveSrc ([int]$RowToMove.RawMinutes) ([string]$RowToMove.Summary) ([string]$RowToMove.RawExcerpt)
             $AttentionItems.Remove($RowToMove) | Out-Null
         }
 
@@ -537,6 +676,8 @@ function Show-ImportReviewDialog {
         if ($null -ne $Sel -and -not [string]::IsNullOrWhiteSpace($Sel.Summary)) {
             [System.Windows.Clipboard]::SetText("$($Sel.Day) ($($Sel.RoundedHours)h): $($Sel.Summary)")
             [System.Windows.MessageBox]::Show("Copied summary to clipboard.", "Copied", 0, 64) | Out-Null
+        } else {
+            [System.Windows.MessageBox]::Show("Select a row in the Needs Attention table first to copy its summary.", "No Row Selected", 0, 48) | Out-Null
         }
     })
 
@@ -551,6 +692,25 @@ function Show-ImportReviewDialog {
     $ApplyBtn.Add_Click({
         $ReadyGrid.CommitEdit([System.Windows.Controls.DataGridEditingUnit]::Cell, $true) | Out-Null
         $ReadyGrid.CommitEdit([System.Windows.Controls.DataGridEditingUnit]::Row, $true) | Out-Null
+        $AttentionGrid.CommitEdit([System.Windows.Controls.DataGridEditingUnit]::Cell, $true) | Out-Null
+        $AttentionGrid.CommitEdit([System.Windows.Controls.DataGridEditingUnit]::Row, $true) | Out-Null
+
+        $MappedRemaining = @($AttentionItems | Where-Object {
+            $_.CanMap -and -not [string]::IsNullOrWhiteSpace([string]$_.AssignTicketKey) -and ([string]$_.AssignTicketKey) -match '^-?\d+$'
+        }).Count
+
+        if ($MappedRemaining -gt 0) {
+            $WarnAns = [System.Windows.MessageBox]::Show(
+                "You still have $MappedRemaining mapped / AI-suggested item(s) in 'AI Suggested Matches & Needs Attention' that have not been moved to Ready.`n`nClick Yes to continue WITHOUT those items, or No to go back and click 'Move Mapped Rows -> Ready ($MappedRemaining)'.",
+                "Unmoved AI Suggestions / Mapped Rows",
+                [System.Windows.MessageBoxButton]::YesNo,
+                [System.Windows.MessageBoxImage]::Warning
+            )
+            if ($WarnAns -ne [System.Windows.MessageBoxResult]::Yes) {
+                return
+            }
+        }
+
         $DialogState.Action = if ($GridIsLoaded) { "Apply" } else { "SaveDraft" }
         $Dlg.DialogResult = $true
     })

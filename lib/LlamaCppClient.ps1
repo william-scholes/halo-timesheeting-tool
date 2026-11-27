@@ -2,7 +2,80 @@
 # Managed local llama.cpp (llama-server.exe) lifecycle, GBNF strict JSON-schema
 # summarization for Gemma 4 E4B, SHA256 content-hash caching, and Settings UI.
 
-$script:AiPromptVersion = "v1-client-safe"
+$script:AiPromptVersion = "v2-client-safe"
+
+function Resolve-UnlinkedAiMatch {
+    param(
+        $MatchedTicketID,
+        [string]$Confidence,
+        [string]$Category,
+        [string]$MatchReason,
+        [string]$RawNotes = "",
+        [hashtable]$CatalogIdSet = @{}
+    )
+
+    $MatchedId = $null
+    if ($null -ne $MatchedTicketID -and "$MatchedTicketID" -match '^-?\d+$') {
+        $MatchedId = [int]$MatchedTicketID
+    }
+
+    $NormConf = if ([string]::IsNullOrWhiteSpace($Confidence)) { "unmatched" } else { $Confidence.Trim().ToLowerInvariant() }
+    $NormCat  = if ([string]::IsNullOrWhiteSpace($Category)) { "ticket" } else { $Category.Trim().ToLowerInvariant() }
+    $Reason   = if ($null -eq $MatchReason) { "" } else { $MatchReason.Trim() }
+
+    # 1. Recover dropped minus sign on negative Quick Time IDs (e.g. model outputs 102 when catalog has -102)
+    if ($null -ne $MatchedId -and $CatalogIdSet.Count -gt 0 -and -not $CatalogIdSet.ContainsKey($MatchedId)) {
+        if ($MatchedId -gt 0 -and $CatalogIdSet.ContainsKey(-$MatchedId)) {
+            $MatchedId = -$MatchedId
+        }
+    }
+
+    # 2. If still unmatched/unknown and not a break, check for a single explicit catalog ticket ID in raw notes (URL or #ID)
+    if (($null -eq $MatchedId -or ($CatalogIdSet.Count -gt 0 -and -not $CatalogIdSet.ContainsKey($MatchedId))) -and $NormCat -ne "break" -and $CatalogIdSet.Count -gt 0 -and -not [string]::IsNullOrWhiteSpace($RawNotes)) {
+        $FoundIds = New-Object System.Collections.Generic.HashSet[int]
+        $RegexMatches = [regex]::Matches($RawNotes, '(?:ticket\?id=|(?<![A-Za-z0-9_])#)(-?\d+)\b')
+        foreach ($M in $RegexMatches) {
+            $Cand = 0
+            if ([int]::TryParse($M.Groups[1].Value, [ref]$Cand) -and $CatalogIdSet.ContainsKey($Cand)) {
+                [void]$FoundIds.Add($Cand)
+            }
+        }
+        if ($FoundIds.Count -eq 1) {
+            foreach ($OnlyId in $FoundIds) { $MatchedId = $OnlyId }
+            $NormConf = "high"
+            if ([string]::IsNullOrWhiteSpace($Reason)) {
+                $Reason = "Raw notes explicitly reference ticket #$MatchedId."
+            }
+        }
+    }
+
+    $IsKnownCatalogId = ($null -ne $MatchedId -and ($CatalogIdSet.Count -eq 0 -or $CatalogIdSet.ContainsKey($MatchedId)))
+
+    # 3. Reconcile category & confidence against the matched ticket ID
+    if ($null -ne $MatchedId -and $NormCat -ne "break") {
+        if ($MatchedId -gt 0 -and $IsKnownCatalogId) {
+            # Any real positive Halo ticket match is a ticket (never misclassify as "Internal (admin/internal_meeting)")
+            $NormCat = "ticket"
+        } elseif ($MatchedId -eq -101) {
+            $NormCat = "admin"
+        } elseif ($MatchedId -eq -102) {
+            $NormCat = "internal_meeting"
+        }
+
+        if ($NormConf -eq "unmatched" -and $IsKnownCatalogId) {
+            $NormConf = "low"
+        }
+    } elseif ($null -eq $MatchedId -and $NormCat -ne "break" -and $NormConf -in @("high", "medium")) {
+        $NormConf = "unmatched"
+    }
+
+    return [PSCustomObject]@{
+        MatchedTicketID = $MatchedId
+        Confidence      = $NormConf
+        Category        = $NormCat
+        MatchReason     = $Reason
+    }
+}
 
 function Get-DefaultAiConfig {
     return [ordered]@{
@@ -348,11 +421,23 @@ Rules:
     $UnlinkedSystemPrompt = @"
 You are a technical timesheet summarizer and ticket matcher for an IT MSP engineer.
 Given a single work block's raw notes and a list of open HaloPSA tickets:
-1. Match the work notes to the single best ticket ID from the provided Open Tickets list ONLY if there is a clear client, project, or topic match (including Quick Time entries like -101 for Admin and -102 for Internal Meeting when present in the list). Otherwise set matched_ticket_id to null.
-2. Write a concise, client-safe HaloPSA time-entry note (1 to 3 short sentences or brief dash bullets) focusing on concrete actions and outcomes.
-3. Strip raw logs, command outputs, IP addresses, credentials or secrets, timestamps, break mentions, and casual chatter.
-4. Never invent work or details not stated in the notes.
-5. Output ONLY valid JSON matching the required schema.
+1. Match the work notes to the single best ticket ID from the provided Open Tickets list if there is a client, project, explicit ticket ID/URL, or topic match (including Quick Time entries like -101 for Admin and -102 for Internal Meeting when present in the list). Keep the EXACT integer ID from the list, including the leading minus sign for negative Quick Time IDs (-101, -102). Only set matched_ticket_id to null if no ticket in the list fits.
+2. Set confidence accurately:
+   - "high": explicit ticket ID/URL, clear client/project match, or clear Quick Time match (e.g. standup -> -102, emails/Slack/timesheets -> -101).
+   - "medium": strong topic or client match to a single ticket in the list.
+   - "low": plausible candidate ticket in the list, but ambiguous or needs human review (still set matched_ticket_id to that best candidate ID).
+   - "unmatched": no ticket in the list fits (set matched_ticket_id to null).
+3. Set category strictly based on the work type:
+   - "ticket": ALWAYS use "ticket" when matched_ticket_id is a positive client/project/service ticket ID (> 0), even if the activity was a meeting, SOW discussion, or sprint planning for that ticket. Also use "ticket" for billable client work whose ticket is missing from the list.
+   - "admin": general non-client admin work or Quick Time -101 (emails, Slack, timesheets).
+   - "internal_meeting": internal team meetings without a client ticket or Quick Time -102 (standups, internal catchups).
+   - "peer_support": helping colleagues without a client ticket.
+   - "training": learning, certifications, or training without a client ticket.
+   - "break": lunch, coffee breaks, personal time, or travel/AFK.
+4. Write a concise, client-safe HaloPSA time-entry note (1 to 3 short sentences or brief dash bullets) focusing on concrete actions and outcomes.
+5. Strip raw logs, command outputs, IP addresses, credentials or secrets, timestamps, break mentions, and casual chatter.
+6. Never invent work or details not stated in the notes.
+7. Output ONLY valid JSON matching the required schema.
 "@
 
     $UnlinkedSchema = @{
@@ -368,9 +453,11 @@ Given a single work block's raw notes and a list of open HaloPSA tickets:
         additionalProperties = $false
     }
 
-    # Build compact Open Tickets catalog text for unlinked matching
+    # Build compact Open Tickets catalog text & ID lookup for unlinked matching
     $CatalogLines = New-Object System.Collections.Generic.List[string]
+    $CatalogIdSet = @{}
     foreach ($T in $TicketCatalog) {
+        $CatalogIdSet[[int]$T.TicketID] = $true
         $CatalogLines.Add("$($T.TicketID) | $($T.TicketType) | $($T.ClientName) | $($T.Project) | $($T.TicketSummary)")
     }
     $CatalogText = if ($CatalogLines.Count -gt 0) { ($CatalogLines.ToArray() -join "`n") } else { "(No open tickets cached)" }
@@ -395,11 +482,18 @@ Given a single work block's raw notes and a list of open HaloPSA tickets:
         $Key = Get-Sha256Hex -Text "unlinked|$script:AiPromptVersion|$ModelTag|$UserPrompt"
         if (-not $ForceRefresh -and $CacheMap.ContainsKey($Key)) {
             $Cached = $CacheMap[$Key]
-            $Blk.MatchedTicketID = $Cached.matched_ticket_id
-            $Blk.Confidence      = [string]$Cached.confidence
-            $Blk.Category        = [string]$Cached.category
+            $Resolved = Resolve-UnlinkedAiMatch `
+                -MatchedTicketID $Cached.matched_ticket_id `
+                -Confidence ([string]$Cached.confidence) `
+                -Category ([string]$Cached.category) `
+                -MatchReason ([string]$Cached.match_reason) `
+                -RawNotes ([string]$Blk.Notes) `
+                -CatalogIdSet $CatalogIdSet
+            $Blk.MatchedTicketID = $Resolved.MatchedTicketID
+            $Blk.Confidence      = $Resolved.Confidence
+            $Blk.Category        = $Resolved.Category
             $Blk.AiSummaryNote   = [string]$Cached.halo_note
-            $Blk.MatchReason     = [string]$Cached.match_reason
+            $Blk.MatchReason     = $Resolved.MatchReason
         } else {
             $PendingUnlinked.Add([PSCustomObject]@{ Block = $Blk; Prompt = $UserPrompt; CacheKey = $Key })
         }
@@ -483,17 +577,25 @@ Given a single work block's raw notes and a list of open HaloPSA tickets:
                 -SchemaName "unlinked_block_match" `
                 -JsonSchema $UnlinkedSchema
 
-            $Item.Block.MatchedTicketID = $Result.matched_ticket_id
-            $Item.Block.Confidence      = [string]$Result.confidence
-            $Item.Block.Category        = [string]$Result.category
+            $Resolved = Resolve-UnlinkedAiMatch `
+                -MatchedTicketID $Result.matched_ticket_id `
+                -Confidence ([string]$Result.confidence) `
+                -Category ([string]$Result.category) `
+                -MatchReason ([string]$Result.match_reason) `
+                -RawNotes ([string]$Item.Block.Notes) `
+                -CatalogIdSet $CatalogIdSet
+
+            $Item.Block.MatchedTicketID = $Resolved.MatchedTicketID
+            $Item.Block.Confidence      = $Resolved.Confidence
+            $Item.Block.Category        = $Resolved.Category
             $Item.Block.AiSummaryNote   = [string]$Result.halo_note
-            $Item.Block.MatchReason     = [string]$Result.match_reason
+            $Item.Block.MatchReason     = $Resolved.MatchReason
             $CacheMap[$Item.CacheKey] = @{
-                matched_ticket_id = $Result.matched_ticket_id
-                confidence        = [string]$Result.confidence
-                category          = [string]$Result.category
+                matched_ticket_id = $Resolved.MatchedTicketID
+                confidence        = $Resolved.Confidence
+                category          = $Resolved.Category
                 halo_note         = [string]$Result.halo_note
-                match_reason      = [string]$Result.match_reason
+                match_reason      = $Resolved.MatchReason
             }
         }
 

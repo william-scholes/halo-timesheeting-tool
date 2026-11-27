@@ -578,10 +578,28 @@ function Save-TicketCache {
 function Get-TicketCache {
     param([PSCustomObject]$Paths)
 
+    $BuildDefaultQuickTimeTickets = {
+        $List = New-Object System.Collections.Generic.List[object]
+        foreach ($QT in @(
+            @{ ID = -101; Summary = "Admin" },
+            @{ ID = -102; Summary = "Internal Meeting" }
+        )) {
+            $List.Add([PSCustomObject]@{
+                TicketID      = $QT.ID
+                TicketType    = "Quick Time"
+                ClientName    = "00 - Internal (Quick Time)"
+                Project       = "Timesheet"
+                TicketSummary = $QT.Summary
+                DisplayLabel  = (Format-TicketDisplayLabel -TicketID $QT.ID -ClientName "00 - Internal (Quick Time)" -Project "Timesheet" -TicketSummary $QT.Summary)
+            })
+        }
+        return @($List.ToArray())
+    }
+
     if (-not (Test-Path -LiteralPath $Paths.TicketCachePath)) {
         return [PSCustomObject]@{
             LastSyncedUtc = $null
-            Tickets       = @()
+            Tickets       = (& $BuildDefaultQuickTimeTickets)
         }
     }
 
@@ -598,20 +616,9 @@ function Get-TicketCache {
             $TicketList.Add($T)
         }
         # Ensure built-in Quick Time categories (-101 Admin, -102 Internal Meeting) are always available offline
-        $BuiltInQT = @(
-            @{ ID = -101; Summary = "Admin" },
-            @{ ID = -102; Summary = "Internal Meeting" }
-        )
-        foreach ($QT in $BuiltInQT) {
-            if (-not $HasId.ContainsKey($QT.ID)) {
-                $TicketList.Insert(0, [PSCustomObject]@{
-                    TicketID      = $QT.ID
-                    TicketType    = "Quick Time"
-                    ClientName    = "00 - Internal (Quick Time)"
-                    Project       = "Timesheet"
-                    TicketSummary = $QT.Summary
-                    DisplayLabel  = (Format-TicketDisplayLabel -TicketID $QT.ID -ClientName "00 - Internal (Quick Time)" -Project "Timesheet" -TicketSummary $QT.Summary)
-                })
+        foreach ($QtObj in (& $BuildDefaultQuickTimeTickets)) {
+            if (-not $HasId.ContainsKey([int]$QtObj.TicketID)) {
+                $TicketList.Insert(0, $QtObj)
             }
         }
         return [PSCustomObject]@{
@@ -621,7 +628,7 @@ function Get-TicketCache {
     } catch {
         return [PSCustomObject]@{
             LastSyncedUtc = $null
-            Tickets       = @()
+            Tickets       = (& $BuildDefaultQuickTimeTickets)
         }
     }
 }
